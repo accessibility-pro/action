@@ -26,6 +26,7 @@ const EVIDENCE_LABELS = {
 /** Headline copy per scan-warning kind, mirroring the report banner. */
 const WARNING_TITLES = {
   wall_detected: 'This scan may not reflect the real page',
+  login_wall: 'The site asked the scanner to sign in',
   http_blocked: 'The site returned an HTTP block',
   bot_challenge: 'The site served a bot-detection challenge',
   consent_wall: 'The site served a full-page consent dialog',
@@ -37,8 +38,14 @@ const WARNING_TITLES = {
   llm_partial_fallback: 'Some rationales fell back to rule templates',
   read_only_scan: 'Read-only scan behind the login',
   // Trustworthy kinds, so they never gate a build — but a run that
-  // says "Scan notice" three times tells a reader nothing. These four
-  // are the ones the report has always titled and the action did not.
+  // says "Scan notice" three times tells a reader nothing. The report's
+  // titles, all of them: src/lib/report/warnings.drift.test.ts compares.
+  interstitial_left_open: 'A dialog the site opens on load stayed open',
+  interstitial_closed: 'The scan closed a dialog the site opens on load',
+  checks_timed_out: 'Some checks ran out of time on some pages',
+  alt_text_check_incomplete: 'The alt-text check could not check every image',
+  cache_buster_refused: 'Pages were loaded without the cache-busting parameter',
+  result_not_persisted: 'The scan finished but could not be saved',
   time_budget: 'The scan reached its time budget',
   language_variants_sampled: 'Other language versions were sampled, not scanned in full',
   probe_budget_adapted: 'Keyboard probing was reduced on slow pages',
@@ -100,7 +107,9 @@ export function rosterSummary(used) {
 /** Hidden anchor that lets the action find and update its own comment. */
 export const COMMENT_MARKER = '<!-- accessibility-pro-action -->';
 
-const URL_IN_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]+/gi;
+// The length of the scheme is bounded: without a bound, text such as
+// `a.a.a.` took time that grew with the square of its length.
+const URL_IN_TEXT = /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"'<>`]+/gi;
 
 /**
  * A URL with its credential-bearing parts replaced: userinfo, query and
@@ -126,12 +135,32 @@ export function redactUrl(url) {
 }
 
 /**
+ * The credential parts of `url` that URL_IN_TEXT cannot see, as
+ * [text, what replaces it] pairs: it ends a URL at a quote, an angle
+ * bracket, a backtick or a space, and a password may hold any of them.
+ * Same as `url_secrets` in the backend's security.py.
+ */
+export function urlSecrets(url) {
+  const [, userinfo, query, fragment] =
+    /^[a-z][a-z0-9+.-]*:\/\/(?:([^/?#]*)@)?[^?#]*(?:\?([^#]*))?(?:#(.*))?$/is.exec(url) || [];
+  const found = new Map();
+  for (const [lead, part, trail] of [['', userinfo, '@'], ['?', query, ''], ['#', fragment, '']]) {
+    for (const form of [part || '', (part || '').replace(/[\s"<>`]/g, encodeURIComponent)]) {
+      if (/[\s"'<>`]/.test(form)) found.set(`${lead}${form}${trail}`, `${lead}***${trail}`);
+    }
+  }
+  return [...found].sort((a, b) => b[0].length - a[0].length);
+}
+
+/**
  * `value` with every URL on one of `hosts` redacted, and every URL that
  * carries userinfo redacted whatever its host, in every string at any
- * depth. Other URLs (rule help links) are left exactly as they were.
+ * depth, object keys included. Other URLs (rule help links) are left
+ * exactly as they were. `secrets` is `urlSecrets()` of the scanned URL.
  */
-export function redactUrlsIn(value, hosts) {
+export function redactUrlsIn(value, hosts, secrets = []) {
   if (typeof value === 'string') {
+    for (const [secret, standIn] of secrets) value = value.split(secret).join(standIn);
     return value.replace(URL_IN_TEXT, (match) => {
       let parsed;
       try {
@@ -143,10 +172,13 @@ export function redactUrlsIn(value, hosts) {
       return ours ? redactUrl(match) : match;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => redactUrlsIn(item, hosts));
+  if (Array.isArray(value)) return value.map((item) => redactUrlsIn(item, hosts, secrets));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactUrlsIn(item, hosts)])
+      Object.entries(value).map(([key, item]) => [
+        redactUrlsIn(key, hosts, secrets),
+        redactUrlsIn(item, hosts, secrets),
+      ])
     );
   }
   return value;
@@ -177,21 +209,33 @@ export function unrepresentativeWarnings(warnings) {
  * Finding text is engine output, not authored copy: a selector like
  * `*|a` or a title containing a pipe would otherwise break out of a
  * table cell, and raw angle brackets read as HTML in a comment body.
+ * Some of it is the scanned page's own text (an aria-label), which must
+ * not become a link, an image or a mention in the bot's comment. GitHub
+ * finds mentions, issue numbers and bare addresses in the finished text,
+ * where a backslash is gone, so those are broken with a zero-width space.
+ * It decodes entities before that, so `&commat;` is a mention too: `&` is
+ * escaped as well.
  */
 function md(value) {
   return String(value ?? '')
-    .replace(/[<>]/g, (c) => (c === '<' ? '&lt;' : '&gt;'))
-    .replace(/\|/g, '\\|')
-    .replace(/\r?\n/g, ' ')
+    .replace(/[\\`*[\]~|]|(?<!\w)_|_(?!\w)/g, '\\$&')
+    .replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
+    .replace(/@(?=\w)|#(?=\d)|:(?=\/\/)|\bwww(?=\.)|\bGH(?=-\d)/gi, '$&\u200b')
+    .replace(/[\r\n]+/g, ' ')
     .trim();
 }
 
-/** Wrap a selector or code fragment in a backtick span that cannot break. */
+/**
+ * Wrap a selector or code fragment in a backtick span that cannot break.
+ * A backtick at either end would join the fence and leave the span open, so
+ * such text is padded; markdown drops one space from each side again.
+ */
 function code(value) {
-  const text = String(value ?? '').replace(/\r?\n/g, ' ').trim();
+  const text = String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
   if (!text) return '';
   const fence = '`'.repeat(Math.max(1, longestBacktickRun(text) + 1));
-  return `${fence}${text}${fence}`;
+  const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
 }
 
 function longestBacktickRun(text) {
@@ -224,10 +268,27 @@ function severityCounts(result) {
   };
 }
 
+/**
+ * The line that stands where the report link would be when the backend
+ * made none on purpose. `quota` is present only for a scan attributed to
+ * an account, and only such a scan is in anyone's dashboard.
+ */
+export function noLinkNote(stats) {
+  if (stats.shareLinkOff === 'account') {
+    return (
+      'No report link: share links are switched off for the account that owns the ' +
+      '`accessibility-pro-token`. The report is in that account\'s dashboard.'
+    );
+  }
+  return stats.quota
+    ? 'No report link, as asked (`share-link: false`). The report is in the dashboard of the account that owns the `accessibility-pro-token`.'
+    : 'No report link, as asked (`share-link: false`). This scan has no `accessibility-pro-token`, so it belongs to no account and its report cannot be opened.';
+}
+
 /** The public URL of a scan's report, or '' when there is nothing to link to. */
 export function reportUrlFor(stats, reportDomain) {
   if (!stats?.id || !stats?.shareToken) return '';
-  return `${reportDomain}/report/${stats.id}?s=${encodeURIComponent(stats.shareToken)}`;
+  return `${reportDomain}/report/${encodeURIComponent(stats.id)}?s=${encodeURIComponent(stats.shareToken)}`;
 }
 
 /**
@@ -281,6 +342,10 @@ export function summarise(result) {
     // this scan. Absent when the row failed to persist - `reportUrlFor`
     // then yields '' and the link is omitted rather than 404ing.
     shareToken: result?.share_token || '',
+    // Why there is no link, when the backend decided not to make one:
+    // 'account' (share links are off for the account that owns the
+    // token) or 'request' (`share-link: false`).
+    shareLinkOff: result?.share_link_off || '',
     url: result?.url || '',
     score: Math.round(Number(result?.score ?? 0)),
     passed: result?.passed !== false,
@@ -345,7 +410,10 @@ function elementLine(issue) {
   // so a bare `select` or `html` is identifiable on its own. Once the
   // tag and accessible name are already on this line, that comment just
   // prints the same text a second time.
-  if (tag && name) selector = selector.replace(/\s*\/\*.*?\*\/\s*$/, '').trim();
+  if (tag && name && selector.trimEnd().endsWith('*/')) {
+    const comment = selector.indexOf('/*');
+    if (comment !== -1) selector = selector.slice(0, comment).trim();
+  }
   if (tag && selector) return `${tag} at ${code(truncate(selector, 120))}`;
   if (tag) return tag;
   if (selector) return code(truncate(selector, 120));
@@ -368,6 +436,11 @@ function contrastLine(issue) {
   return `measured ${span}${required}`;
 }
 
+/** Mirrors `LEGAL_RISK_TIER_1` in backend/services/scoring/scoring.py,
+ *  pinned by `src/lib/scoring.legal-tier.test.ts`. Read from the criterion,
+ *  not the payload's `legal_risk_tier`, which can be another criterion's. */
+const TIER1_CRITERIA = ['1.1.1', '1.4.3', '2.1.1', '2.4.7', '4.1.2'];
+
 /** The chips after a finding title: what it is and how well we know it. */
 function issueChips(issue) {
   const chips = [];
@@ -376,7 +449,7 @@ function issueChips(issue) {
   const evidence = EVIDENCE_LABELS[issue.evidence_level];
   if (evidence) chips.push(evidence);
   if (issue.confidence_bucket) chips.push(`${md(issue.confidence_bucket)} confidence`);
-  if (issue.legal_risk_tier === 1) chips.push('**Tier-1 legal risk**');
+  if (TIER1_CRITERIA.includes(issue.wcag)) chips.push('**Tier-1 legal risk**');
   const occurrences = Number(issue.occurrences || 0);
   if (occurrences > 1) chips.push(`${occurrences} elements`);
   if (typeof issue.fixability_minutes === 'number' && issue.fixability_minutes > 0) {
@@ -464,7 +537,7 @@ export function renderScanSection(
   const engines = rosterSummary(stats.engines);
 
   const lines = [
-    `${heading} ${showVerdict ? verdict : ''}${md(stats.url)}`,
+    `${heading} ${showVerdict ? verdict : ''}${String(stats.url ?? '').replace(/[<>|\s[\]`\\]/g, encodeURIComponent)}`,
     '',
     `Score **${stats.score}/100** · WCAG ${md(result?.wcag_level || 'AA')} · ` +
       `${stats.totalIssues} finding${stats.totalIssues === 1 ? '' : 's'} · ${engines}` +
@@ -575,6 +648,9 @@ export function renderScanSection(
           ? ' · Copy-as-PR fixes need an `accessibility-pro-token` so the scan is attributed to your account'
           : '';
     lines.push(`**[Open the full report](${reportUrl})**${fixes}`, '');
+  } else if (stats.shareLinkOff) {
+    // No link on purpose is said, so nobody looks for a missing one.
+    lines.push(noLinkNote(stats), '');
   }
 
   const plan = quotaLine(stats.quota);

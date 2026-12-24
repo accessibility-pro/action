@@ -100,8 +100,16 @@ export function setOutput(name, value) {
   appendFileSync(file, `${name}<<${delimiter}\n${text}\n${delimiter}\n`, 'utf8');
 }
 
+/**
+ * One plain line in the log. The runner reads a line that starts with `::`
+ * as a command, and `##[` anywhere in one, so neither may come from the text.
+ */
 export function info(message) {
-  process.stdout.write(`${message}\n`);
+  const line = String(message)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/^\s*::/, ': :')
+    .replace(/##\[/g, '## [');
+  process.stdout.write(`${line}\n`);
 }
 
 export function debug(message) {
@@ -122,7 +130,7 @@ export function notice(message, props = {}) {
 }
 
 export function startGroup(name) {
-  process.stdout.write(`::group::${name}\n`);
+  issueCommand('group', {}, name);
 }
 
 export function endGroup() {

@@ -64,8 +64,9 @@ inputs:
     description: |
       `false` keeps this scan away from every AI provider: no page content
       is sent to a model, and the report says "AI off (scan request)".
-      Every finding still comes from the engines; only the plain-language
-      explanations are skipped. An account with AI switched off on its
+      Every finding still comes from the engines, and its explanation
+      comes from our written rule reference instead of being generated.
+      An account with AI switched off on its
       Account page gets no AI whatever this says, and a scan sent with
       the cf-access inputs (a signed-in scan) uses AI only if the account
       opted in there.
@@ -132,6 +133,17 @@ inputs:
       that could change data are blocked and the form error check is skipped.
       Set to `false` for a test site where the scanner may submit forms.
       Has no effect on a scan of a public site.
+    required: false
+    default: 'true'
+  share-link:
+    description: |
+      By default a scan gets a share link, and the comment and the
+      `report-url` output carry it, so that a reader of the pull request
+      can open the report without an account. (None is made while share
+      links are switched off for the account that owns the token.) Set to `false` for a report that only
+      your account can open: no link is made, and the comment says so.
+      Use it with an `accessibility-pro-token`; a scan without one belongs
+      to no account, and its report then cannot be opened by anyone.
     required: false
     default: 'true'
   github-token:

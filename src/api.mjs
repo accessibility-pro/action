@@ -198,6 +198,7 @@ export async function runScan({
   token,
   siteHeaders = {},
   readOnly = true,
+  shareLink = true,
   oidcToken,
   timeoutMs,
   retries,
@@ -233,6 +234,9 @@ export async function runScan({
   // and nowhere else. Never logged here: the values are masked secrets.
   if (Object.keys(siteHeaders).length) payload.headers = siteHeaders;
   if (readOnly === false) payload.read_only = false;
+  // Only ever sent as false, like `ai`: a backend that does not know the
+  // field ignores it and makes the link it always made.
+  if (shareLink === false) payload.share_link = false;
 
   const res = await httpRequestWithRetry(endpoint, {
     method: 'POST',

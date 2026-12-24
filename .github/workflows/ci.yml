@@ -32,8 +32,8 @@ jobs:
         # runners. Both must pass, or the action is only safe on one.
         node: ['20', '24']
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: ${{ matrix.node }}
       - name: Syntax check every module
@@ -44,7 +44,7 @@ jobs:
   action-metadata:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: action.yml parses and points at a file that exists
         run: |
           node -e "
@@ -69,7 +69,7 @@ jobs:
       id-token: write        # bucket free-tier quota by repository
       security-events: write # upload SARIF to code scanning
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - id: scan
         uses: ./
@@ -82,14 +82,22 @@ jobs:
           sarif-file: a11y.sarif
 
       - name: Outputs are populated
+        env:
+          # Through env, never interpolated into the script: an output can
+          # carry text that did not come from this workflow.
+          PASSED: ${{ steps.scan.outputs.passed }}
+          SCORE: ${{ steps.scan.outputs.score }}
+          ENGINES: ${{ steps.scan.outputs.engines-used }}
+          REPORT_URL: ${{ steps.scan.outputs.report-url }}
+          SCAN_ID: ${{ steps.scan.outputs.scan-id }}
         run: |
-          echo "passed=${{ steps.scan.outputs.passed }}"
-          echo "score=${{ steps.scan.outputs.score }}"
-          echo "engines=${{ steps.scan.outputs.engines-used }}"
-          echo "report=${{ steps.scan.outputs.report-url }}"
-          test -n "${{ steps.scan.outputs.scan-id }}"     || { echo "scan-id empty"; exit 1; }
-          test -n "${{ steps.scan.outputs.report-url }}"  || { echo "report-url empty"; exit 1; }
-          test -n "${{ steps.scan.outputs.engines-used }}" || { echo "engines-used empty"; exit 1; }
+          echo "passed=$PASSED"
+          echo "score=$SCORE"
+          echo "engines=$ENGINES"
+          echo "report=$REPORT_URL"
+          test -n "$SCAN_ID"                              || { echo "scan-id empty"; exit 1; }
+          test -n "$REPORT_URL"                           || { echo "report-url empty"; exit 1; }
+          test -n "$ENGINES"                              || { echo "engines-used empty"; exit 1; }
           test -s a11y.sarif                              || { echo "SARIF not written"; exit 1; }
           # require() would treat a .sarif extension as JavaScript.
           node -e "
@@ -100,7 +108,7 @@ jobs:
             console.log('SARIF ok: ' + s.runs[0].results.length + ' results');
           "
 
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: a11y.sarif
           category: accessibility

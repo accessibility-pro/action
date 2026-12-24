@@ -56,6 +56,15 @@ export function pageArtifactUri(url) {
   }
 }
 
+/**
+ * A SARIF message may hold links written `[text](address)`, and code
+ * scanning shows them. The text can be the scanned page's own, so the two
+ * brackets that make a link are kept apart.
+ */
+function noLinks(text) {
+  return String(text || '').replace(/\](?=\()/g, ']\u200b');
+}
+
 function levelFor(severity) {
   return SEVERITY_TO_LEVEL[String(severity || '').toLowerCase()] ?? 'note';
 }
@@ -86,8 +95,8 @@ function runForScan(scan, version) {
       rulesById.set(ruleId, {
         id: ruleId,
         name: issue.title || ruleId,
-        shortDescription: { text: String(issue.title || ruleId).slice(0, 120) },
-        fullDescription: { text: String(issue.description || '').slice(0, 500) },
+        shortDescription: { text: noLinks(issue.title || ruleId).slice(0, 120) },
+        fullDescription: { text: noLinks(issue.description).slice(0, 500) },
         ...(issue.help_url ? { helpUri: issue.help_url } : {}),
         properties: {
           wcag: issue.wcag || '',
@@ -103,7 +112,7 @@ function runForScan(scan, version) {
       ruleId,
       level: levelFor(issue.severity),
       message: {
-        text: String(issue.description || issue.title || '').slice(0, 500),
+        text: noLinks(issue.description || issue.title).slice(0, 500),
       },
       locations: [
         {

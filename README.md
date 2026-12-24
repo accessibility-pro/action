@@ -104,7 +104,7 @@ page is a separate scan against your quota.
           sarif-file: a11y.sarif
           fail-on: none          # let code scanning own the verdict
 
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: a11y.sarif
@@ -166,8 +166,11 @@ the gate is stricter, never looser.
 
       - name: Block release below 90
         if: steps.a11y.outputs.score < 90
+        env:
+          SCORE: ${{ steps.a11y.outputs.score }}
+          REPORT_URL: ${{ steps.a11y.outputs.report-url }}
         run: |
-          echo "Score ${{ steps.a11y.outputs.score }}, report ${{ steps.a11y.outputs.report-url }}"
+          echo "Score $SCORE, report $REPORT_URL"
           exit 1
 ```
 
@@ -230,7 +233,7 @@ with "Blocked by sign-in" and says what to check.
 | `fail-on-unrepresentative` | `true` | Fail when the scanner could not see the real page. See below. |
 | `ignore-rules` | `''` | Reviewed findings that must not gate the build, one rule id per line, optionally `@` a URL or selector fragment. See below. |
 | `engines` | *(all five)* | Comma-separated subset of `axe-core`, `lighthouse`, `pa11y`, `ibm-equal-access`, `arc-style`. |
-| `ai` | `true` | From 2.5.0. `false` keeps the scan away from every AI provider: no page content is sent to a model, only the plain-language explanations are skipped, and the comment says "AI off (scan request)". An account with AI off on its Account page gets no AI whatever this says, and a scan with the `cf-access-*` inputs uses AI only if the account opted in to AI on signed-in scans. |
+| `ai` | `true` | From 2.5.0. `false` keeps the scan away from every AI provider: no page content is sent to a model, the explanation of each finding comes from our written rule reference instead of being generated, and the comment says "AI off (scan request)". An account with AI off on its Account page gets no AI whatever this says, and a scan with the `cf-access-*` inputs uses AI only if the account opted in to AI on signed-in scans. |
 | `comment` | `sticky` | `sticky` updates one comment in place, `new` adds one per run, `off` disables it. |
 | `top-issues` | `5` | Findings listed inline, ranked by impact (1 to 25). |
 | `annotations` | `true` | Emit build-failing findings as workflow annotations. |
@@ -239,6 +242,7 @@ with "Blocked by sign-in" and says what to check.
 | `accessibility-pro-token` | `''` | API token. Scans are attributed to your account, appear in your dashboard, and draw on your plan's CI allowance instead of the free tier. |
 | `cf-access-client-id` | `''` | Client ID of a Cloudflare Access service token, for a site behind Access. Use with `cf-access-client-secret`; needs a token on Developer or above. |
 | `cf-access-client-secret` | `''` | Client Secret of the same service token. |
+| `share-link` | `true` | From 2.6.0. By default a scan gets a share link, carried by the comment and the `report-url` output, so a reader of the pull request can open the report without an account (none is made while share links are switched off for the account that owns the token). `false` makes none: the report can be opened only by the account that owns the `accessibility-pro-token`, and the comment says so. Without a token the scan belongs to no account, and the report cannot be opened by anyone. |
 | `read-only` | `true` | From 2.5.0. A scan that uses the service token is read-only: requests that could change data are blocked and the form error check is skipped. Set `false` for a test site where the scanner may submit forms. |
 | `github-token` | `${{ github.token }}` | Token used to post the comment. |
 | `timeout-minutes` | `15` | Per-attempt budget for one scan request (1 to 60). |
@@ -257,7 +261,7 @@ behaves as `comment: off` and logs a deprecation notice.
 | `passed` | `true` when every scanned URL cleared the gate. |
 | `score` | Score (0 to 100) of the lowest-scoring URL. |
 | `scan-id` | Scan id of the lowest-scoring URL. |
-| `report-url` | Hosted report for the lowest-scoring URL, including its share token. Store the whole URL: the id alone does not open the report. |
+| `report-url` | Hosted report for the lowest-scoring URL, including its share token. Store the whole URL: the id alone does not open the report. Empty with `share-link: false`, and when the account that owns the token has switched share links off. The link works for 30 days. A scan run with an API token belongs to that account, which can renew the link from the report; a scan run without one has no owner, and its link ends after 30 days. |
 | `violations-critical` / `-high` / `-medium` / `-low` | Counts across every scanned URL. |
 | `total-issues` | Total findings reported as violations. |
 | `manual-review-count` | Findings that need a human look rather than counting as violations. |
@@ -334,6 +338,8 @@ Without a token:
 - **10 scans per day per repository**
 - **10 scans per hour**, so an accidental loop cannot drain the day's
   allowance in minutes
+- **100 scans per day for all repositories of one GitHub account or
+  organisation together**
 
 Add `permissions: id-token: write` so the quota is attributed to your
 repository through a signed GitHub OIDC token rather than to a shared

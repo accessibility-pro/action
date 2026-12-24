@@ -14,7 +14,7 @@
  */
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,7 +157,8 @@ const RICH_ISSUE = {
   source_engine: 'axe-core',
   evidence_level: 'pixel-verified',
   confidence_bucket: 'high',
-  legal_risk_tier: 1,
+  // Of another criterion, as merged findings could store it.
+  legal_risk_tier: 2,
   impact_score: 88,
   occurrences: 9,
   occurrence_selectors: ['.btn.primary', '.btn.secondary'],
@@ -188,7 +189,7 @@ const FRAMEWORK_ISSUE = {
   location: '[aria-controls="radix-:r7:"]',
 };
 
-function run(env, { inputs }) {
+function run(env, { inputs, cwd }) {
   const dir = mkdtempSync(join(tmpdir(), 'apscan-'));
   const outputFile = join(dir, 'output.txt');
   const summaryFile = join(dir, 'summary.md');
@@ -217,6 +218,7 @@ function run(env, { inputs }) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [join(ACTION, 'src', 'main.mjs')], {
       env: childEnv,
+      cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -776,6 +778,38 @@ console.log('\n[31] Credentials in the scanned URL are never published (F6)');
   check('a failed scan carries no credential', leaks(failLog).length === 0 && leaks(r.summary).length === 0, leaks(failLog).join(','));
 }
 
+// A password holding a character that ends a URL in prose, and the URL as
+// an object key (security scan F10 and F28, 2026-12).
+{
+  const QUOTED_URL = "https://preview:pa'ss-W0RD@staging.acme.test/app?bypass=K3Y";
+  const dirQ = mkdtempSync(join(tmpdir(), 'ap-quoted-'));
+  scenario = {
+    response: (u) => ({ ...scanResult(u), hidden_occurrences_by_page: { [QUOTED_URL]: 4 }, note: `Login wall at ${QUOTED_URL}` }),
+  };
+  r = await run({ 'INPUT_RESULTS-FILE': join(dirQ, 'raw.json') }, { inputs: { url: QUOTED_URL } });
+  const raw = readFileSync(join(dirQ, 'raw.json'), 'utf8');
+  check('a quoted password and a URL used as a key are redacted', !/W0RD|K3Y/.test(raw) && /"https:\/\/\*\*\*@staging\.acme\.test\/app\?\*\*\*":\s*4/.test(raw), raw.slice(0, 400));
+  const shown = r.stdout.split('\n').filter((line) => !line.startsWith('::add-mask::')).join('\n');
+  check('neither reaches the log', !/W0RD|K3Y/.test(shown));
+}
+
+// Text of the scanned page (an aria-label) is not markup in the bot's
+// comment: no link, image, mention, issue number or bare address (security
+// scan F58, 2026-12).
+{
+  const HOSTILE = '[Fix it here](https://evil.example/login) ![x](https://evil.example/p.png) @octocat closes #12 www.evil.example ~~x~~';
+  scenario = {
+    response: (u) => scanResult(u, { passed: false, issues: [{ ...RICH_ISSUE, title: HOSTILE, accessible_name: HOSTILE }] }),
+  };
+  captured.comments = [];
+  await run({}, { inputs: { url: 'https://example.com' } });
+  const body = captured.comments[0]?.body || '';
+  check('the hostile label is in the comment', body.includes('Fix it here'), body.slice(0, 600));
+  check('it makes no link or image', !/(^|[^\\])\]\(https?:\/\/evil/.test(body) && !/(^|[^\\])\[Fix it here/.test(body), body.match(/.{0,60}Fix it here.{0,60}/)?.[0]);
+  check('it mentions nobody and names no issue', !body.includes('@octocat') && !body.includes('#12'));
+  check('it holds no address GitHub would link', !body.includes('https://evil') && !body.includes('www.evil'));
+}
+
 // Plain URLs are shown exactly as before.
 scenario = { response: (u) => scanResult(u) };
 captured.comments = [];
@@ -992,6 +1026,131 @@ r = await run({ INPUT_AI: 'false' }, { inputs: { url: 'https://example.com/' } }
 scenario = { response: (u) => scanResult(u) };
 await run({}, { inputs: { url: 'https://example.com/' } });
 check('no ai input sends no ai field', !('ai' in captured.scanBodies.at(-1).payload), JSON.stringify(captured.scanBodies.at(-1).payload));
+
+// --------------------------------------------------------------- share-link
+console.log('\n[share-link] The report link is optional (#93 item 9)');
+// Every CI scan gets a share link, so that a reader of the pull request
+// can open the report. `share-link: false` asks for none; an account can
+// also have share links switched off. Either way the comment says there
+// is no link, and why, where the link would have been.
+scenario = { response: (u) => scanResult(u) };
+await run({}, { inputs: { url: 'https://example.com/' } });
+check('no share-link input sends no share_link field', !('share_link' in captured.scanBodies.at(-1).payload), JSON.stringify(captured.scanBodies.at(-1).payload));
+await run({ 'INPUT_SHARE-LINK': 'true' }, { inputs: { url: 'https://example.com/' } });
+check('share-link true sends no field', !('share_link' in captured.scanBodies.at(-1).payload));
+{
+  const bad = await run({ 'INPUT_SHARE-LINK': 'sometimes' }, { inputs: { url: 'https://example.com/' } });
+  check('share-link must be true or false', bad.code !== 0, `code=${bad.code}`);
+}
+scenario = { response: (u) => ({ ...scanResult(u, { share_token: null }), share_link_off: 'request', quota: { tier: 'team', ci_scans_used: 3, ci_scans_limit: 500 } }) };
+captured.comments = [];
+r = await run({ 'INPUT_SHARE-LINK': 'false' }, { inputs: { url: 'https://example.com/' } });
+{
+  const body = captured.comments[0]?.body || '';
+  check('share_link false sent', captured.scanBodies.at(-1).payload.share_link === false, JSON.stringify(captured.scanBodies.at(-1).payload));
+  check('exit 0: no link is not a failure', r.code === 0, `code=${r.code}\n${r.stderr}`);
+  check('report-url empty', r.outputs['report-url'] === '', JSON.stringify(r.outputs['report-url']));
+  check('the comment says no link, as asked, and where the report is', body.includes('No report link, as asked (`share-link: false`). The report is in the dashboard'), body.slice(-700));
+  check('no link to the report anywhere in the comment', !body.includes('/report/'), body.slice(-700));
+}
+scenario = { response: (u) => ({ ...scanResult(u, { share_token: null }), share_link_off: 'request' }) };
+captured.comments = [];
+await run({ 'INPUT_SHARE-LINK': 'false' }, { inputs: { url: 'https://example.com/' } });
+check('without a token the comment says the report cannot be opened', (captured.comments[0]?.body || '').includes('belongs to no account and its report cannot be opened'), (captured.comments[0]?.body || '').slice(-600));
+scenario = { response: (u) => ({ ...scanResult(u, { share_token: null }), share_link_off: 'account', quota: { tier: 'team', ci_scans_used: 3, ci_scans_limit: 500 } }) };
+captured.comments = [];
+r = await run({}, { inputs: { url: 'https://example.com/' } });
+{
+  const body = captured.comments[0]?.body || '';
+  check('the account switch is named as the reason', body.includes('No report link: share links are switched off for the account'), body.slice(-700));
+  check('exit 0', r.code === 0, `code=${r.code}`);
+}
+scenario = { response: (u) => scanResult(u, { share_token: null }) };
+captured.comments = [];
+await run({}, { inputs: { url: 'https://example.com/' } });
+check('a report that failed to persist gets no note about settings', !(captured.comments[0]?.body || '').includes('No report link'), (captured.comments[0]?.body || '').slice(-500));
+
+// --------------------------------------------------- hostile page text
+console.log('\n[44] Text from the scanned page stays text');
+{
+  const { redactUrlsIn, renderComment } = await import(new URL('../src/render.mjs', import.meta.url));
+  const comment = (issue, url = 'https://example.com/') =>
+    renderComment([scanResult(url, { passed: false, issues: [{ ...RICH_ISSUE, ...issue }] })], {
+      reportDomain: 'https://www.accessibilitypro.app', topIssues: 5, failed: true, context: {},
+    });
+  // CommonMark: a code span ends at the first backtick run as long as the
+  // one that opened it, and a backtick beside the fence joins it.
+  const spanHolds = (line, text) => {
+    const [fence] = /`+/.exec(line);
+    const rest = line.slice(line.indexOf(fence) + fence.length);
+    const close = [...rest.matchAll(/`+/g)].find((m) => m[0].length === fence.length);
+    return Boolean(close) && rest.slice(0, close.index).trim() === text;
+  };
+  for (const selector of ['#![x](https://evil.example/a.png)`', '`![x](https://evil.example/a.png)', '``', '`a``b`']) {
+    const line = comment({ location: selector, element_tag: 'a', accessible_name: '' }).split('\n').find((l) => l.includes(' at `'));
+    check(`a selector with a backtick at its edge stays in its code span: ${selector}`, spanHolds(line.slice(line.indexOf(' at ') + 4), selector), line);
+  }
+  const entities = comment({ title: '&commat;octocat &#x40;octocat &#64;octocat &num;12' });
+  check('an entity cannot spell a mention or an issue number', !/&(commat|num|#x40|#64);/.test(entities) && entities.includes('&amp;commat;octocat'), entities.slice(0, 400));
+  check('a lone carriage return does not start a new line', !/\r/.test(comment({ title: 'a\r# Heading', location: 'b\r# Heading' })));
+  const heading = comment({}, 'https://my_pr.example/![x](https://evil.example/a.png)`').split('\n').find((l) => l.startsWith('### '));
+  check('the scanned address makes no image in the heading', !/[[\]`]/.test(heading), heading);
+  const link = renderComment([scanResult('https://example.com/', { id: 'x)[y](https://evil.example' })], {
+    reportDomain: 'https://www.accessibilitypro.app', topIssues: 5, failed: false, context: {},
+  });
+  check('a scan id cannot leave the report link', !link.includes('[y](https://evil'), link.slice(-700));
+
+  // Both took time that grew with the square of the length (8 s for 160 KB).
+  const started = Date.now();
+  redactUrlsIn('a.'.repeat(400_000), new Set(['x']));
+  comment({ location: `a${'/* */ x'.repeat(100_000)}`, element_tag: 'a', accessible_name: 'n' });
+  check('long page text is handled in linear time', Date.now() - started < 10_000, `${Date.now() - started} ms`);
+}
+
+console.log('\n[45] Nothing from a response becomes a workflow command');
+scenario = {
+  response: (u) => ({
+    ...scanResult(u, { id: 'x\n::add-mask::INJECTED' }),
+    quota: { tier: 'team\n::error::INJECTED ##[error]INJECTED', ci_scans_used: 1, ci_scans_limit: 500 },
+  }),
+};
+r = await run({}, { inputs: { url: 'https://example.com/%0A::error::INJECTED' } });
+check('the tier is in the log', r.stdout.includes('Plan: team'), r.stdout.slice(-500));
+check('no line of the log is an injected command', !r.stdout.split(/[\r\n]+/).some((l) => /^\s*::(add-mask|error)::INJECTED/.test(l) || l.includes('##[error]')), r.stdout);
+
+console.log('\n[46] The files are written where the workflow said');
+{
+  const LINKY = '[Fix it here](https://evil.example/login)';
+  scenario = { response: (u) => scanResult(u, { issues: [{ ...RICH_ISSUE, title: LINKY, description: LINKY }] }) };
+  const workspace = mkdtempSync(join(tmpdir(), 'apscan-ws-'));
+  const outside = mkdtempSync(join(tmpdir(), 'apscan-outside-'));
+  // A junction on Windows, where a symbolic link needs a privilege.
+  symlinkSync(outside, join(workspace, 'reports'), 'junction');
+  r = await run({ 'INPUT_SARIF-FILE': 'reports/a11y.sarif' }, { inputs: { url: 'https://example.com/' }, cwd: workspace });
+  check('a linked folder is refused', r.code === 1 && r.stdout.includes('symbolic link in the workspace'), r.stdout.slice(-400));
+  check('nothing was written through it', readdirSync(outside).length === 0, readdirSync(outside).join(', '));
+  if (process.platform !== 'win32') {
+    symlinkSync(join(outside, 'target'), join(workspace, 'a11y.sarif'));
+    r = await run({ 'INPUT_SARIF-FILE': 'a11y.sarif' }, { inputs: { url: 'https://example.com/' }, cwd: workspace });
+    check('a linked file is refused', r.code === 1 && !existsSync(join(outside, 'target')), r.stdout.slice(-400));
+  }
+  mkdirSync(join(workspace, 'out'));
+  r = await run({ 'INPUT_SARIF-FILE': 'out/new/a11y.sarif' }, { inputs: { url: 'https://example.com/' }, cwd: workspace });
+  const sarifText = readFileSync(join(workspace, 'out', 'new', 'a11y.sarif'), 'utf8');
+  check('a plain folder is still written', r.code === 0 && sarifText.includes('Fix it here'), r.stdout.slice(-400));
+  check('page text makes no link in the SARIF messages', !/"text": ".*\]\(https:/.test(sarifText), sarifText.slice(0, 900));
+}
+
+console.log('\n[47] Tokens to an http backend on another machine are warned about');
+{
+  const { stdout: local } = await run({ 'INPUT_ACCESSIBILITY-PRO-TOKEN': 'apt_e2etokene2etokene2etokene2etokene2etokene2e0' }, { inputs: { url: 'https://example.com/' } });
+  check('no warning for this machine', !local.includes('unencrypted'), local.slice(0, 500));
+  const far = await run(
+    { 'INPUT_ACCESSIBILITY-PRO-TOKEN': 'apt_e2etokene2etokene2etokene2etokene2etokene2e0', 'INPUT_BACKEND-URL': 'http://backend.invalid', INPUT_RETRIES: '0' },
+    { inputs: { url: 'https://example.com/' } }
+  );
+  check('a warning for another one', far.stdout.includes('unencrypted'), far.stdout.slice(0, 500));
+}
 
 backend.close();
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`}`);

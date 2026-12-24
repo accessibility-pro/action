@@ -4,6 +4,48 @@ All notable changes to the GitHub Action ship here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [SemVer](https://semver.org).
 
+## [Unreleased]
+
+## [2.6.0] · 2026-12-24
+
+### Added
+- **`share-link` input.** `share-link: false` asks for a report without
+  a share link: the comment has no report address and says so, and the
+  `report-url` output is empty. The report is then in the dashboard of
+  the account that owns the `accessibility-pro-token`; a scan without a
+  token belongs to no account, and its report cannot be opened.
+  Default `true`.
+
+- **Every scan notice has its own title.** Seven of them were shown as
+  "Scan notice": a sign-in page, a dialog that stayed open or was closed,
+  checks that ran out of time, images the alt-text check did not reach,
+  a site that refuses unknown parameters, and a report that was not saved.
+- **A warning when tokens would travel unencrypted**, which happens only
+  with your own `backend-url` on an `http` address of another machine.
+
+### Security
+- Some fixes to how the pull request comment, the SARIF file, the results
+  file and the log are written. We recommend this version to everyone;
+  workflows on `@v2` get it by themselves.
+
+### Changed
+- **The free tier has a limit per GitHub account.** All repositories of
+  one account or organisation together have 100 free scans a day, next to
+  the 10 a day of each repository. Scans with a token are not affected.
+- **The examples use `github/codeql-action/upload-sarif@v4`**, the
+  current version.
+- **The report link expires after 30 days.** An account can renew it
+  from the report. A scan without a token has no owner, so its link ends
+  then.
+- **No link when share links are off for the account.** An account can
+  switch share links off on its Account page. Its scans then get no
+  report link whatever the input says, and the comment names the reason.
+
+### Fixed
+- **"Tier-1 legal risk" follows the finding's WCAG criterion.** A few
+  findings on other criteria had the label, and a few on a Tier 1
+  criterion did not.
+
 ## [2.5.1] · 2026-10-09
 
 ### Fixed

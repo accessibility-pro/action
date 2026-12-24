@@ -8,8 +8,8 @@
  * the way to the reader.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import * as core from './core.mjs';
 import { mintOidcToken, resolveGate, runScan } from './api.mjs';
@@ -18,6 +18,7 @@ import {
   quotaLine,
   redactUrl,
   redactUrlsIn,
+  urlSecrets,
   renderComment,
   renderSummary,
   reportUrlFor,
@@ -31,7 +32,7 @@ import { pullRequestNumber, readEvent, repository, upsertComment } from './githu
 // scanning attributes a finding to the release that produced it. Bump
 // with the CHANGELOG entry; test/e2e.mjs [27] fails when they diverge
 // (v2.1.1 shipped announcing itself as 2.1.0).
-const ACTION_VERSION = '2.5.1';
+const ACTION_VERSION = '2.6.0';
 const WCAG_LEVELS = ['A', 'AA', 'AAA'];
 const COMMENT_MODES = ['sticky', 'new', 'off'];
 
@@ -48,6 +49,12 @@ function normaliseOrigin(value, inputName) {
     throw new Error(`Input '${inputName}' must be http or https (got '${value}').`);
   }
   return trimmed;
+}
+
+/** `http:` to another machine: whatever is sent can be read on the way. */
+function isClearText(origin) {
+  const { protocol, hostname } = new URL(origin);
+  return protocol === 'http:' && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(hostname);
 }
 
 function readConfig() {
@@ -140,9 +147,12 @@ function readConfig() {
   // Read-only is the backend's default for a scan with site headers; only
   // an explicit `false` is sent.
   const readOnly = core.getBooleanInput('read-only', true);
+  // A link is the backend's default; only an explicit `false` is sent.
+  const shareLink = core.getBooleanInput('share-link', true);
 
   return {
     readOnly,
+    shareLink,
     urls,
     wcagLevel,
     failOn,
@@ -174,8 +184,31 @@ function readConfig() {
   };
 }
 
+/** Is `path` inside `folder`? */
+function isInside(folder, path) {
+  const rest = relative(folder, path);
+  return rest !== '' && rest.split(sep)[0] !== '..' && !isAbsolute(rest);
+}
+
+/**
+ * The workspace can be a checkout of a pull request, and a symbolic link in
+ * it would send this file somewhere the workflow did not name.
+ */
+function assertNoLinkOut(absolute) {
+  const workspace = process.cwd();
+  if (!isInside(workspace, absolute)) return;
+  let existing = absolute;
+  while (!lstatSync(existing, { throwIfNoEntry: false })) existing = dirname(existing);
+  const root = realpathSync(workspace);
+  const isLink = existing === absolute && lstatSync(existing).isSymbolicLink();
+  if (isLink || (realpathSync(existing) !== root && !isInside(root, realpathSync(existing)))) {
+    throw new Error(`Refusing to write ${absolute}: the path goes through a symbolic link in the workspace.`);
+  }
+}
+
 function writeJsonFile(path, data) {
   const absolute = resolve(path);
+  assertNoLinkOut(absolute);
   mkdirSync(dirname(absolute), { recursive: true });
   writeFileSync(absolute, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   return absolute;
@@ -250,6 +283,13 @@ async function main() {
       `gate: ${config.gate.describe}.`
   );
 
+  if (isClearText(config.backendUrl) && (config.token || Object.keys(config.siteHeaders).length)) {
+    core.warning(
+      '`backend-url` is an http address, so the tokens in this scan request are sent ' +
+        'unencrypted. Use https.'
+    );
+  }
+
   const oidcToken = await mintOidcToken(config.oidcAudience);
   if (!oidcToken && !config.token) {
     core.info(
@@ -275,8 +315,9 @@ async function main() {
       // Not a URL; nothing of it to redact.
     }
   }
+  const secrets = config.urls.flatMap(urlSecrets);
   for (const url of config.urls) {
-    const shownUrl = redactUrlsIn(url, hosts);
+    const shownUrl = redactUrlsIn(url, hosts, secrets);
     core.startGroup(`Scanning ${shownUrl}`);
     try {
       const scanned = await runScan({
@@ -290,11 +331,12 @@ async function main() {
         token: config.token,
         siteHeaders: config.siteHeaders,
         readOnly: config.readOnly,
+        shareLink: config.shareLink,
         oidcToken,
         timeoutMs: config.timeoutMs,
         retries: config.retries,
       });
-      const result = labelIgnoredSources(redactUrlsIn(scanned, hosts), config.ignoreRules);
+      const result = labelIgnoredSources(redactUrlsIn(scanned, hosts, secrets), config.ignoreRules);
       const stats = summarise(result);
       if (!stats.hasBackendVerdict) {
         throw new Error(
@@ -335,7 +377,7 @@ async function main() {
       }
       results.push(result);
     } catch (err) {
-      const message = redactUrlsIn(err?.message || String(err), hosts);
+      const message = redactUrlsIn(err?.message || String(err), hosts, secrets);
       unscanned.push({ url: shownUrl, message });
       core.warning(`Could not scan ${shownUrl}: ${message}`);
     } finally {
